@@ -90,6 +90,14 @@ def read_clock(precision):
     return int((time.time() + 0x83aa7e80) * 4294967296) ^ \
            int(random.getrandbits(32 + precision))
 
+def get_ts64(timestamp):
+    # Timestamps in NTP messages don't include the NTP era
+    return timestamp & 0xffffffffffffffff
+
+def expand_ts64(timestamp, reference):
+    # Select the NTP era in which the timestamp is closest to the reference
+    return timestamp + ((reference - timestamp + 2**63) >> 64 << 64)
+
 @dataclass
 class NtpMessage:
     # Both NTPv5 and NTPv4
@@ -512,11 +520,20 @@ class NtpClient:
             T2 = self.prev_response.receive_ts
             T3 = response.transmit_ts
             T4 = self.prev_receive_ts
+            era = self.prev_response.era
         else:
             T1 = self.last_transmit_ts
             T2 = response.receive_ts
             T3 = response.transmit_ts
             T4 = receive_ts
+            era = response.era
+
+        if era is None:
+            # NTPv4 doesn't provide the era, assume it's the closest one
+            T2 = expand_ts64(T2, T1)
+        else:
+            T2 += era << 64
+        T3 = expand_ts64(T3, T2)
 
         offset = 0.5 * ((T2 - T1) + (T3 - T4)) / 2**32
         delay = abs((T4 - T1) - (T3 - T2)) / 2**32
@@ -616,13 +633,13 @@ class NtpServer:
             poll = -10
             timescale = Ntp5Timescale.UTC
             flags = self.flags
-            era = 0
+            era = receive_ts >> 64
 
             if request.flags & Ntp5Flag.INTERLEAVED:
                 if request.server_cookie != 0 and request.server_cookie in self.saved_timestamps:
                     flags |= Ntp5Flag.INTERLEAVED
                     transmit_ts = self.saved_timestamps[request.server_cookie]
-                server_cookie = receive_ts
+                server_cookie = get_ts64(receive_ts)
             else:
                 server_cookie = 0
             client_cookie = request.client_cookie
@@ -637,11 +654,11 @@ class NtpServer:
                 time_sources_resp = self.time_sources[request.time_sources_req[0]:
                                                       request.time_sources_req[0] + request.time_sources_req[1] // 8]
             if request.reference_ts_ is not None:
-                reference_ts_ = self.reference_ts
+                reference_ts_ = get_ts64(self.reference_ts)
             if request.secondary_rx_ts is not None:
                 secondary_rx_ts = {}
                 if Ntp5Timescale.UTC in request.secondary_rx_ts:
-                    secondary_rx_ts[Ntp5Timescale.UTC] = (era, receive_ts)
+                    secondary_rx_ts[Ntp5Timescale.UTC] = (era, get_ts64(receive_ts))
             if request.draft_id is not None:
                 draft_id = OUR_DRAFT_ID[:len(request.draft_id)]
 
@@ -661,10 +678,10 @@ class NtpServer:
             if request.reference_ts == Ntp4MagicRefTs.NTP5:
                 reference_ts = Ntp4MagicRefTs.NTP5
             else:
-                reference_ts = self.reference_ts
+                reference_ts = get_ts64(self.reference_ts)
 
         return NtpMessage(request.version, NtpMode.SERVER, self.stratum, poll, self.precision,
-                          self.root_delay, root_disp, receive_ts, transmit_ts,
+                          self.root_delay, root_disp, get_ts64(receive_ts), get_ts64(transmit_ts),
                           timescale, era, flags, server_cookie, client_cookie,
                           self.leap4, reference_id, reference_ts, origin_ts,
                           server_info=server_info, reference_ids_resp=reference_ids_resp,
@@ -690,7 +707,7 @@ class NtpServer:
 
         # Avoid conflict with a previous receive timestamp, e.g. after
         # a backward step of the clock
-        while receive_ts in self.saved_timestamps:
+        while get_ts64(receive_ts) in self.saved_timestamps:
             receive_ts += 1
 
         try:
@@ -736,7 +753,7 @@ class NtpServer:
         logging.info("Sent NTPv{} response ({}) to {}".format(response.version, len(message), address))
         logging.debug("  {}".format(response))
 
-        self.save_timestamps(receive_ts, transmit_ts)
+        self.save_timestamps(get_ts64(receive_ts), transmit_ts)
 
     def stop(self):
         self.sock.close()
